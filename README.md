@@ -26,13 +26,11 @@ standalone library so it can be reused outside Pokémon battle analysis.
 
 ## Install
 
-Add to `moon.mod.json`:
+Add to `moon.mod`:
 
-```json
-{
-  "deps": {
-    "ushironoko/nash-mbt": "0.1.0"
-  }
+```moonbit
+import {
+  "ushironoko/nash-mbt@0.1.1",
 }
 ```
 
