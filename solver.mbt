@@ -321,8 +321,10 @@ fn sanitize_strategy(
 ///|
 /// Exploitability of a pair of mixed strategies against the payoff matrix.
 ///
-/// Defined as `max_j (Aᵀp)[j] − min_i (Aq)[i]`, which is 0 iff (p, q) is a
-/// Nash equilibrium (up to floating-point tolerance).
+/// Defined as `max_i (Aq)[i] − min_j (pᵀA)[j]`: the row player's payoff when
+/// it best-responds to `q`, minus its payoff when the column player
+/// best-responds to `p`. It is 0 iff (p, q) is a Nash equilibrium (up to
+/// floating-point tolerance).
 pub fn exploitability(
   matrix : FiniteMatrix,
   row : MixedStrategy,

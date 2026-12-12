@@ -14,16 +14,16 @@ the mixed-strategy Nash equilibrium is the solution of the LP pair below.
 
 ```
 max v
-s.t. Σⱼ x_j · A[i, j] ≥ v   (∀i)
-     Σⱼ x_j = 1,  x_j ≥ 0
+s.t. Σᵢ p_i · A[i, j] ≥ v   (∀j)
+     Σᵢ p_i = 1,  p_i ≥ 0
 ```
 
 ### Dual LP (column player)
 
 ```
 min u
-s.t. Σᵢ y_i · A[i, j] ≤ u   (∀j)
-     Σᵢ y_i = 1,  y_i ≥ 0
+s.t. Σⱼ q_j · A[i, j] ≤ u   (∀i)
+     Σⱼ q_j = 1,  q_j ≥ 0
 ```
 
 LP duality gives `max v = min u = v*` (the game value).
@@ -101,15 +101,20 @@ Both are surfaced through `SimplexStatus::{Infeasible, Unbounded}`.
 
 ## Iterative learners (`fictitious.mbt`)
 
-For large matrices where the exact LP is unnecessary or BLAS is unavailable.
+For large matrices where the exact LP is unnecessary.
 
 ### Fictitious play (Brown 1951 / Robinson 1951)
 
 Each round, both players best-respond to the opponent's empirical frequency.
-For zero-sum games the time-averaged strategies converge to Nash (Robinson,
-*Ann. Math.* 54).
+For zero-sum games Robinson (*Ann. Math.* 54) proves that the best-response
+payoffs against the empirical (time-averaged) strategies converge to the game
+value, so their exploitability tends to 0.
 
-- **Profile**: simple, low memory. Convergence is `O(1/√T)` (slow).
+- **Profile**: simple, low memory, but slow, with no fast rate guaranteed.
+  Karlin (1959) conjectured `O(1/√T)`; Daskalakis & Pan (FOCS 2014) disproved
+  this for adversarial tie-breaking (as slow as `Ω(T^(-1/n))` on the `n×n`
+  identity game), and a 2025 preprint (Wang) reports `Ω(T^(-1/3))` on a 10×10
+  game whose only ties are in the first round.
 - **Use case**: debugging, independent cross-check of the simplex path,
   fallback for ill-conditioned inputs.
 
@@ -146,6 +151,12 @@ relative to entries of order one.
 - Chvátal, *Linear Programming*, Ch. 2, 3
 - Dantzig (1951), Cowles Monograph 13, Ch. XX
 - Robinson (1951), *Annals of Mathematics* 54
+- Karlin (1959), *Mathematical Methods and Theory in Games, Programming, and
+  Economics*
+- Daskalakis & Pan (2014) "A Counter-Example to Karlin's Strong Conjecture
+  for Fictitious Play", FOCS 2014, arXiv:1412.4840
+- Wang (2025) "Tie-breaking Agnostic Lower Bound for Fictitious Play",
+  arXiv:2507.09902
 - Freund & Schapire (1999), *Games Econ. Behav.* 29,
   DOI:10.1006/game.1999.0738
 - Lanctot et al. (2017) "A Unified Game-Theoretic Approach to Multiagent RL",
