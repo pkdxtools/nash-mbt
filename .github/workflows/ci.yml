@@ -42,7 +42,21 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          bash scripts/install_moon.sh
+          # The Windows installer can fail to publish ~/.moon/bin with "Access
+          # to the path ... is denied" (seen on windows-2022 with the pinned
+          # version). Clear the partial install and retry.
+          for attempt in 1 2 3; do
+            rm -rf "$HOME/.moon"
+            if bash scripts/install_moon.sh; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "install_moon failed on all attempts" >&2
+              exit 1
+            fi
+            echo "install_moon failed (attempt $attempt); retrying in 15 s"
+            sleep 15
+          done
           echo "$USERPROFILE/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Install BLAS (Linux)
