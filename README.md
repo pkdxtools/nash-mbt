@@ -103,7 +103,7 @@ match @nash.solve_zero_sum(a) {
 
 ```bash
 moon check                 # type check
-moon test --target native  # 56 tests
+moon test --target native  # 57 tests
 ```
 
 `moon build` only applies to binary packages — this is a library, so use
