@@ -6,8 +6,9 @@ standalone library so it can be reused outside Pokémon battle analysis.
 
 ## What it does
 
-- **Zero-sum LP solver** — von Neumann minimax via shift-and-normalise +
-  tableau simplex (Phase-1 / Phase-2, Bland's rule for cycle prevention).
+- **Zero-sum LP solver** — von Neumann minimax via range normalisation (payoffs
+  mapped onto `[1, 2]`) + tableau simplex (power-of-two scaling, Harris ratio
+  test, re-inversion every 40 pivots, Bland's rule under degeneracy).
   Pure-saddle fast path for degenerate matrices.
 - **Iterative learners** — Fictitious Play (Brown 1951 / Robinson 1951) and
   Multiplicative Weights Update (Freund & Schapire 1999).
@@ -25,13 +26,11 @@ standalone library so it can be reused outside Pokémon battle analysis.
 
 ## Install
 
-Add to `moon.mod.json`:
+Add to `moon.mod`:
 
-```json
-{
-  "deps": {
-    "ushironoko/nash-mbt": "0.1.0"
-  }
+```moonbit
+import {
+  "ushironoko/nash-mbt@0.1.1",
 }
 ```
 
@@ -62,7 +61,7 @@ platforms, rewrite the link flags before invoking `moon`:
 | ------- | -------------------------------------------------------------------- |
 | Linux   | `-lopenblas -llapack -lm`                                            |
 | macOS   | `-framework Accelerate` (default)                                    |
-| Windows | `-LC:/msys64/mingw64/lib -lopenblas` (MSYS2; set MOON_CC accordingly)|
+| Windows | full path to an MSVC-built `openblas.lib` (CI: `scripts/windows-blas`)|
 
 See the comment block in `moon.pkg` for details.
 
@@ -91,7 +90,7 @@ match @nash.solve_zero_sum(a) {
 | ---------------------------------------------- | ---------------------------------------------- |
 | `FiniteMatrix::new(data) -> Result[..]`        | Validate a payoff matrix (rectangular, finite) |
 | `MixedStrategy::new(probs)` / `::uniform(n)`   | Construct a probability simplex vector         |
-| `solve_zero_sum(m) -> LpResult`                | Nash equilibrium via shift-and-normalise LP    |
+| `solve_zero_sum(m) -> LpResult`                | Nash equilibrium via range-normalised LP       |
 | `expected_payoff(p, A, q)`                     | `pᵀ A q`                                       |
 | `best_response(A, axis, opponent)`             | Argmax / argmin row or column                  |
 | `fictitious_play(...)` / `mwu(...)`            | Iterative learners                             |
@@ -104,7 +103,7 @@ match @nash.solve_zero_sum(a) {
 
 ```bash
 moon check                 # type check
-moon test --target native  # 32 tests
+moon test --target native  # 56 tests
 ```
 
 `moon build` only applies to binary packages — this is a library, so use
@@ -127,5 +126,5 @@ MIT. See [`LICENSE`](LICENSE).
 Originally part of [`pkdxtools/pkdx`](https://github.com/pkdxtools/pkdx).
 The cross-validation tests use [`mizchi/numbt`](https://github.com/mizchi/numbt)
 for independent matrix arithmetic. References to von Neumann (1928),
-Dantzig (1951), Bland (1977), Robinson (1951), Freund & Schapire (1999),
+Dantzig (1951), Harris (1973), Bland (1977), Robinson (1951), Freund & Schapire (1999),
 and Lanctot et al. (2017) — see `docs/theory.md`.

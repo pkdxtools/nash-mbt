@@ -12,7 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          # macos-14 is no longer offered ("configuration 'macos-14-arm64-us-default'
+          # is not supported"). macos-15 is the arm64 label that replaces it.
+          - os: macos-15
             label: darwin-arm64
           - os: ubuntu-22.04
             label: linux-x86_64
@@ -24,19 +26,38 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # The toolchain is pinned to scripts/moon-version (moonc 0.10.18, the
+      # version pkdx builds with). With the latest CLI the legacy mizchi/*
+      # dependencies fail to load before they are unpacked into .mooncakes/,
+      # so fetch_dependencies.sh finds nothing to migrate. install_moon.sh
+      # checks the archive against scripts/moon-sha256.txt.
       - name: Install MoonBit (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          bash scripts/install_moon.sh
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Install MoonBit (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
-          Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
-          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
-          echo "$env:USERPROFILE\.moon\bin" | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
+          # The Windows installer can fail to publish ~/.moon/bin with "Access
+          # to the path ... is denied" (seen on windows-2022 with the pinned
+          # version). Clear the partial install and retry.
+          for attempt in 1 2 3; do
+            rm -rf "$HOME/.moon"
+            if bash scripts/install_moon.sh; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "install_moon failed on all attempts" >&2
+              exit 1
+            fi
+            echo "install_moon failed (attempt $attempt); retrying in 15 s"
+            sleep 15
+          done
+          echo "$USERPROFILE/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Install BLAS (Linux)
         if: runner.os == 'Linux'
@@ -44,29 +65,62 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libopenblas-dev liblapack-dev
 
-      - name: Install BLAS (Windows)
+      # moon 0.10 on Windows builds with MSVC (cl.exe, found by moon itself)
+      # and ignores a MinGW MOON_CC, so OpenBLAS is the MSVC static build from
+      # scripts/windows-blas (LAPACK enabled), the same as pkdx's Windows leg.
+      - name: Restore OpenBLAS install cache (Windows)
         if: runner.os == 'Windows'
+        id: openblas-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blas\installed
+          key: nashmbt-openblas-msvc-x64-windows-static-${{ hashFiles('scripts/windows-blas/**') }}
+
+      - name: Install OpenBLAS with LAPACK (Windows, MSVC static)
+        if: runner.os == 'Windows'
+        id: openblas-install
         shell: pwsh
         run: |
-          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-openblas
-          Add-Content $env:GITHUB_PATH "C:\msys64\mingw64\bin"
+          # The runner's vcpkg clone may lack the pinned baseline, so fetch it
+          # (vcpkg resolves versions/baseline.json and host ports from it).
+          $baseline = (Get-Content -Raw scripts/windows-blas/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the vcpkg baseline $baseline failed" }
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          & $vcpkg install --triplet x64-windows-static `
+            --overlay-ports=scripts/windows-blas/ports `
+            --x-manifest-root=scripts/windows-blas `
+            --x-install-root=C:\blas\installed
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install openblas failed (exit $LASTEXITCODE)" }
+          $root = 'C:/blas/installed/x64-windows-static'
+          if (-not (Test-Path "$root/lib/openblas.lib")) { throw "openblas.lib not found under $root" }
+          if (-not ((Test-Path "$root/include/cblas.h") -or (Test-Path "$root/include/openblas/cblas.h"))) { throw "cblas.h not found under $root" }
+          Get-ChildItem "$root/lib" | Format-Table Name, Length | Out-String | Write-Host
+          # Read by scripts/configure_native_link_flags.sh in later steps.
+          Add-Content -Path $env:GITHUB_ENV -Value "NASHMBT_OPENBLAS_ROOT=$root"
 
-      - name: Configure MoonBit compiler (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "MOON_CC=C:/msys64/mingw64/bin/gcc.exe" >> "$GITHUB_ENV"
+      - name: Save OpenBLAS install cache (Windows)
+        # Saved right after a successful install, so a later failure in the
+        # Build or Test steps does not discard the OpenBLAS build.
+        if: runner.os == 'Windows' && steps.openblas-install.outcome == 'success' && steps.openblas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blas\installed
+          key: ${{ steps.openblas-cache.outputs.cache-primary-key }}
 
       - name: moon update
         run: moon update
         shell: bash
 
       # `moon update` only refreshes the registry index — actual download to
-      # .mooncakes/ happens lazily on the next moon command. Force the fetch
-      # now so configure_native_link_flags.sh can rewrite the vendored mizchi
+      # .mooncakes/ happens lazily on the next moon command. `moon install` is
+      # not a fetch any more (it installs a global binary and needs <SOURCE>).
+      # Force the fetch now, migrating the legacy mizchi/* manifests that moonc
+      # rejects, so configure_native_link_flags.sh can rewrite the vendored
       # numbt / blas moon.pkg files (otherwise only the root moon.pkg is
-      # rewritten and Windows fails to find cblas.h at the MSYS2 path).
+      # rewritten and Windows cannot find cblas.h / openblas.lib).
       - name: Fetch dependencies
-        run: moon install
+        run: bash scripts/fetch_dependencies.sh
         shell: bash
 
       - name: Configure native link flags

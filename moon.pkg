@@ -18,8 +18,10 @@ import {
 // reach the build). Recommended replacements:
 //   Linux:   -lopenblas -llapack -lm
 //   macOS:   -framework Accelerate (matches default below; no rewrite needed)
-//   Windows: -LC:/msys64/mingw64/lib -lopenblas (MSYS2-installed; CI sets
-//            MOON_CC to a mingw-w64 gcc.exe)
+//   Windows: the full path to an MSVC-built openblas.lib (moon 0.10 uses
+//            cl.exe and ignores a MinGW MOON_CC; CI builds it with
+//            scripts/windows-blas and rewrites the flags with
+//            scripts/configure_native_link_flags.sh)
 options(
   link: { "native": { "cc-link-flags": "-framework Accelerate" } },
   "supported-targets": "native",

@@ -1,11 +1,13 @@
 ///|
 /// Public API for zero-sum two-player matrix game Nash equilibrium.
 ///
-/// Reduces the game to an LP via the standard shift-and-normalize technique
-/// (Dantzig 1951): shift the payoff matrix so all entries are positive, solve
-/// the primal LP `min Σyᵢ s.t. A'ᵀy ≥ 1, y ≥ 0` and the dual LP
-/// `max Σxⱼ s.t. A'x ≤ 1, x ≥ 0`, then recover mixed strategies via
-/// `pᵢ = yᵢ / Σy`, `qⱼ = xⱼ / Σx`, and value `v = 1/Σy − shift`.
+/// Reduces the game to an LP via the standard normalize-and-invert technique
+/// (Dantzig 1951): map the payoff matrix affinely onto [1, 2] by its own range,
+/// so every entry is positive and of order one. Solve the primal LP
+/// `min Σyᵢ s.t. Sᵀy ≥ 1, y ≥ 0` and the dual LP `max Σxⱼ s.t. Sx ≤ 1, x ≥ 0`
+/// (S the mapped matrix), then recover mixed strategies via `pᵢ = yᵢ / Σy`,
+/// `qⱼ = xⱼ / Σx`, and the value through the inverse map
+/// `v = (1/Σy − 1) · range + min`.
 ///
 /// Reference: Ferguson, *Game Theory* Part II §4.
 
@@ -34,11 +36,28 @@ fn min_entry(matrix : FiniteMatrix) -> Double {
 }
 
 ///|
+/// Find the maximum entry of a FiniteMatrix.
+fn max_entry(matrix : FiniteMatrix) -> Double {
+  let mut m = matrix.at(0, 0)
+  for r in 0..<matrix.rows() {
+    for c in 0..<matrix.cols() {
+      let v = matrix.at(r, c)
+      if v > m {
+        m = v
+      }
+    }
+  }
+  m
+}
+
+///|
 /// Tolerance for pure-saddle-point detection in `solve_zero_sum`. A game has a
 /// pure saddle iff `maxmin == minmax` (von Neumann); when the gap is below this
 /// tolerance we return the pure-strategy equilibrium directly instead of
-/// routing through the shift-and-normalise LP path. This is both a speedup
-/// (no simplex iterations on matrices that are trivially resolved) and a
+/// routing through the normalise-and-invert LP path. The tolerance is relative
+/// to the payoff range when that range is below 1 (see `detect_pure_saddle`).
+/// This is both a speedup (no simplex iterations on matrices that are trivially
+/// resolved) and a
 /// robustness fix: highly degenerate LPs (many near-identical rows/columns)
 /// can cause the two-phase tableau simplex to make numerically bad pivots and
 /// emit a negative strategy component, which `sanitize_strategy` then rejects
@@ -101,8 +120,12 @@ fn detect_pure_saddle(matrix : FiniteMatrix) -> (Int, Int, Double)? {
       best_col = c
     }
   }
+  // Below a payoff range of 1 the tolerance scales with the range, so a game and its
+  // rescaling by 1e-10 take the same branch. Above it the tolerance stays absolute.
+  let span = max_entry(matrix) - min_entry(matrix)
+  let tol = if span < 1.0 { SADDLE_TOL * span } else { SADDLE_TOL }
   let gap = best_col_max - best_row_min
-  if gap <= SADDLE_TOL {
+  if gap <= tol {
     // Saddle value: arithmetic mean avoids biasing toward either bound when
     // the gap is ≤ 0 due to FP noise. The true value lies in [best_row_min,
     // best_col_max].
@@ -204,13 +227,18 @@ pub fn solve_zero_sum(matrix : FiniteMatrix) -> LpResult raise SolverError {
     None => ()
   }
   let min_e = min_entry(matrix)
-  // Shift so that all entries of A' are ≥ 1 (strictly positive value guaranteed).
-  let shift = if min_e < 1.0 { 1.0 - min_e } else { 0.0 }
+  let span = max_entry(matrix) - min_e
+  if !(span > 0.0) {
+    raise InconsistentGame("payoff range is not positive")
+  }
+  // Map the payoffs affinely onto [1, 2] by their own range: S = (A − min)/span + 1.
+  // S is positive, and its entries are O(1) at any payoff scale, so the LP tolerances
+  // act on the game itself rather than on its magnitude. Inverse map: A = (S − 1)·span + min.
   let shifted = Array::make(rows, ([] : Array[Double]))
   for r in 0..<rows {
     let row = Array::make(cols, 0.0)
     for c in 0..<cols {
-      row[c] = matrix.at(r, c) + shift
+      row[c] = (matrix.at(r, c) - min_e) / span + 1.0
     }
     shifted[r] = row
   }
@@ -231,7 +259,7 @@ pub fn solve_zero_sum(matrix : FiniteMatrix) -> LpResult raise SolverError {
     raise InconsistentGame("zero col LP sum")
   }
   let v_shifted = 1.0 / sum_y
-  let value = v_shifted - shift
+  let value = (v_shifted - 1.0) * span + min_e
   let p = Array::make(rows, 0.0)
   for i in 0..<rows {
     p[i] = y[i] / sum_y

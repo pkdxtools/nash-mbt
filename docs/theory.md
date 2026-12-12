@@ -1,8 +1,9 @@
 # LP formulation and solver internals
 
 The Nash solver rests on the **minimax theorem** (von Neumann 1928) and the
-**zero-sum LP equivalence** (Dantzig 1951). Implementation uses **two-phase
-simplex with Bland's rule** (Bland 1977).
+**zero-sum LP equivalence** (Dantzig 1951). Implementation uses a **tableau
+simplex** with Harris' ratio test and Bland's rule under degeneracy (Harris
+1973, Bland 1977), with periodic re-inversion of the basis.
 
 ## Zero-sum two-player game and LP
 
@@ -27,51 +28,74 @@ s.t. Σᵢ y_i · A[i, j] ≤ u   (∀j)
 
 LP duality gives `max v = min u = v*` (the game value).
 
-## Shift-and-normalise
+## Normalise-and-invert
 
-Applying two-phase simplex directly to a matrix containing negative entries is
-prone to degeneracy and numerical drift. Instead:
+Applying the simplex directly to raw payoffs makes its tolerances depend on the
+scale of the game: at payoffs of order 1e-10, every game looks like a pure
+saddle to absolute tolerances. Instead:
 
-1. Compute `shift = -min(A) + 1` and form `A' = A + shift`. Now `A' > 0`.
-2. Solve the primal LP:
+1. Map the payoffs affinely onto `[1, 2]` by their own range. With
+   `span = max(A) − min(A)`, form `S = (A − min(A)) / span + 1`. Now `S > 0`,
+   and its entries are of order one at any scale. The inverse map is
+   `A = (S − 1) · span + min(A)`.
+2. Solve the column LP:
    ```
    max Σⱼ xⱼ
-   s.t. A' x ≤ 1,  x ≥ 0
+   s.t. S x ≤ 1,  x ≥ 0
    ```
-   Recover `qⱼ = xⱼ / Σⱼ xⱼ` and `v = 1/Σxⱼ − shift`.
-3. Solve the dual LP for the row strategy `p`:
+   Recover `qⱼ = xⱼ / Σⱼ xⱼ`.
+3. Solve the row LP for the row strategy `p`:
    ```
    min Σᵢ yᵢ
-   s.t. A'ᵀ y ≥ 1,  y ≥ 0
+   s.t. Sᵀ y ≥ 1,  y ≥ 0
    ```
-   `pᵢ = yᵢ / Σy`, with the same value (primal–dual agreement).
+   `pᵢ = yᵢ / Σy`. The value is `v = (1/Σy − 1) · span + min(A)`. In exact
+   arithmetic `Σy` and `Σx` give the same value.
 
-**Implementation**: `solver.mbt::solve_zero_sum`. Two LPs are solved
-internally to recover the strategy pair.
+**Implementation**: `solver.mbt::solve_zero_sum`. Both LPs are solved
+internally; the value is taken from the row LP.
 
 ### Pure-saddle fast path
 
 Before invoking the LP we check `max_i min_j A[i,j] == min_j max_i A[i,j]`
-(within `SADDLE_TOL = 1e-10`). If equal, the game has a pure equilibrium;
+(within `SADDLE_TOL = 1e-10`, multiplied by the payoff range when that range is
+below 1, so that rescaling a game does not change the branch taken). If equal, the
+game has a pure equilibrium;
 returning it directly avoids simplex pivots on highly degenerate inputs that
 can drift into negative-component strategies.
 
 ## Simplex core (`simplex.mbt`)
 
-Standard form `max cᵀx s.t. Ax ≤ b, x ≥ 0`:
+Standard form `max cᵀx s.t. Ax ≤ b, x ≥ 0`, solved on a dense tableau:
 
-- **Two-phase**: Phase 1 introduces artificial variables `z` minimising
-  `Σz` to find an initial basic feasible solution; Phase 2 swaps to the
-  original objective.
-- **Bland's rule** (1977): when multiple pivot candidates exist, take the
-  smallest index. Prevents cycling in degenerate tableaux.
-- **Iteration cap**: `MAX_ITERS = 5000` as a safety net (Bland guarantees
-  termination but pathological inputs can be slow).
+- **Two phases, only when needed**: rows with `b ≥ 0` start from their slack.
+  Phase 1 (artificial variables `z`, minimising `Σz`) runs only if some `b` is
+  negative. Phase 2 optimises the original objective.
+- **Power-of-two scaling**: rows, columns and the objective are scaled by powers
+  of two, which is exact in binary floating point. The tolerances below therefore
+  act on entries of order one at any input scale.
+- **Pivot floors**: a pivot must exceed `PIVOT_ABS_EPS = 1e-9` and
+  `PIVOT_REL_EPS = 1e-9` times the largest entry of its column. Elements at the
+  level of rounding noise are never pivoted on.
+- **Harris ratio test** (Harris 1973): pass 1 bounds the step with the
+  feasibility tolerance `FEAS_EPS = 1e-9`; pass 2 takes the largest admissible
+  pivot among the rows within that bound. Basic values that dip below zero by at
+  most `FEAS_EPS` are reset to zero.
+- **Entering rule**: Dantzig's most negative reduced cost. After
+  `BLAND_AFTER = 20` consecutive degenerate pivots the rule switches to Bland's
+  smallest-index rule (and the leaving row to the smallest basis index among
+  ties) until a non-degenerate pivot occurs (Bland 1977). This rules out cycling.
+- **Re-inversion**: every `REFACTOR_EVERY = 40` pivots the tableau is rebuilt
+  from the original data by Gauss-Jordan elimination on the basis, and once more
+  before the solution is read off, so rounding errors do not accumulate.
+- **Iteration cap**: `MAX_ITERS = 5000` pivots per phase. Exceeding it raises
+  `IterationLimit`.
 
 ### Degenerate cases
 
-- **Infeasible**: Phase-1 ends with non-zero artificial residual.
-- **Unbounded**: every entry in the pivot column is ≤ 0.
+- **Infeasible**: the Phase-1 residual (sum of the basic artificials) exceeds
+  `OPT_EPS`.
+- **Unbounded**: no row has an entry in the entering column above the pivot floor.
 
 Both are surfaced through `SimplexStatus::{Infeasible, Unbounded}`.
 
@@ -100,17 +124,23 @@ Weights updated multiplicatively by exponentiated payoffs. Regret is
 
 ## Numerical tolerances
 
-| Site                              | Threshold | Reason                                |
-| --------------------------------- | --------- | ------------------------------------- |
-| `solve_zero_sum` saddle detection | 1e-10     | Avoids LP on near-pure games          |
-| `MixedStrategy::new` sum check    | 1e-9      | Probability simplex tolerance         |
-| `sanitize_strategy` negative tol  | 1e-9      | Clamp simplex floating-point noise    |
-| `simplex` PIVOT_EPS               | 1e-12     | Treat as zero in pivot comparisons    |
-| `simplex` OPT_EPS                 | 1e-9      | Reduced-cost optimality criterion     |
-| Exploitability ≈ 0 (caller-side)  | 1e-6      | Convention for "this is Nash" verdict |
+| Site                                    | Threshold            | Reason                                                |
+| --------------------------------------- | -------------------- | ----------------------------------------------------- |
+| `solve_zero_sum` saddle detection       | 1e-10 × min(1, span) | Avoids LP on near-pure games; scale-free below span 1 |
+| `MixedStrategy::new` sum check          | 1e-9                 | Probability simplex tolerance                         |
+| `sanitize_strategy` negative tol        | 1e-9                 | Clamp simplex floating-point noise                    |
+| `simplex` PIVOT_ABS_EPS / PIVOT_REL_EPS | 1e-9 / 1e-9          | Pivot floor: absolute, and relative to the column     |
+| `simplex` FEAS_EPS                      | 1e-9                 | Harris ratio test: basic values may dip below zero    |
+| `simplex` OPT_EPS                       | 1e-9                 | Reduced-cost optimality; Phase-1 infeasibility        |
+| Exploitability ≈ 0 (caller-side)        | 1e-6                 | Convention for "this is Nash" verdict                 |
+
+The simplex tolerances apply to the power-of-two scaled problem, so they are
+relative to entries of order one.
 
 ## References
 
+- Harris (1973) "Pivot selection methods of the Devex LP code",
+  *Mathematical Programming* 5
 - Bland (1977) "New finite pivoting rules", DOI:10.1287/moor.2.2.103
 - Bertsimas & Tsitsiklis, *Introduction to Linear Optimization* §3.3–3.5
 - Chvátal, *Linear Programming*, Ch. 2, 3

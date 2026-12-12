@@ -20,8 +20,17 @@ case "${RUNNER_OS:-$(uname -s)}" in
     STUB_CFLAGS=""
     ;;
   Windows | MINGW* | MSYS* | CYGWIN*)
-    FLAGS="-LC:/msys64/mingw64/lib -lopenblas"
-    STUB_CFLAGS="-IC:/msys64/mingw64/include -IC:/msys64/mingw64/include/openblas"
+    # Windows x86_64 builds with MSVC (cl.exe / link.exe). moon 0.10 ignores a
+    # non-cl MOON_CC here, and the MSYS2 MinGW headers break cl, so the static
+    # OpenBLAS (BLAS + LAPACK) built by scripts/windows-blas is used instead.
+    # cc-link-flags reach link.exe as written, so the .lib is passed by path.
+    : "${NASHMBT_OPENBLAS_ROOT:?NASHMBT_OPENBLAS_ROOT must point at the vcpkg x64-windows-static OpenBLAS install (see scripts/windows-blas)}"
+    if [ ! -f "$NASHMBT_OPENBLAS_ROOT/lib/openblas.lib" ]; then
+      echo "configure_native_link_flags: $NASHMBT_OPENBLAS_ROOT/lib/openblas.lib not found" >&2
+      exit 1
+    fi
+    FLAGS="$NASHMBT_OPENBLAS_ROOT/lib/openblas.lib"
+    STUB_CFLAGS="-I$NASHMBT_OPENBLAS_ROOT/include -I$NASHMBT_OPENBLAS_ROOT/include/openblas"
     ;;
   *)
     echo "unsupported runner OS: ${RUNNER_OS:-$(uname -s)}" >&2

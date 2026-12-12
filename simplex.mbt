@@ -10,12 +10,30 @@
 /// ```
 ///
 /// `b` may contain negative entries; Phase 1 with artificial variables finds an
-/// initial basic feasible solution.
+/// initial basic feasible solution. Rows with `b ≥ 0` start from their slack, so an
+/// LP with a non-negative `b` (for example the column LP of a matrix game) needs no
+/// Phase 1.
+///
+/// Numerical safeguards (see the constants below):
+/// - Rows, columns and the objective are scaled by powers of two. The scaling is
+///   exact in binary floating point, so the tolerances act on entries of order one
+///   whatever the scale of the input.
+/// - A pivot must be large in absolute terms (`PIVOT_ABS_EPS`) and relative to its
+///   column (`PIVOT_REL_EPS`). Elements at the level of rounding noise are never
+///   pivoted on.
+/// - The leaving row is chosen by Harris' two-pass ratio test, which takes the
+///   largest pivot among the rows whose ratios lie within the feasibility tolerance.
+/// - The entering column has the most negative reduced cost (Dantzig's rule). After
+///   `BLAND_AFTER` consecutive degenerate pivots the rule switches to Bland's
+///   smallest-index rule until a non-degenerate pivot occurs, which rules out cycling.
+/// - The tableau is rebuilt from the original data every `REFACTOR_EVERY` pivots, so
+///   rounding errors do not accumulate.
 ///
 /// References:
 /// - Chvátal, *Linear Programming* (1983), Ch. 2, 3
 /// - Bertsimas & Tsitsiklis, *Introduction to Linear Optimization* §3.3–3.5
 /// - Bland (1977) "New finite pivoting rules", DOI:10.1287/moor.2.2.103
+/// - Harris (1973) "Pivot selection methods of the Devex LP code", Mathematical Programming 5
 
 ///|
 pub(all) struct LpProblem {
@@ -32,115 +50,313 @@ pub(all) enum SimplexStatus {
 } derive(Show, Eq)
 
 ///|
-/// Maximum pivot iterations before bailing out. Bland's rule guarantees
-/// termination, but this caps pathological inputs.
+/// Maximum pivot iterations per phase before raising `IterationLimit`.
 const MAX_ITERS : Int = 5000
 
 ///|
-/// Pivot comparison tolerance — values with magnitude below are treated as zero.
-const PIVOT_EPS : Double = 1.0e-12
+/// Absolute pivot floor on the scaled tableau. Smaller entries are rounding noise.
+const PIVOT_ABS_EPS : Double = 1.0e-9
 
 ///|
-/// Optimal/feasibility tolerance for reduced costs and Phase 1 residual.
+/// Relative pivot floor: a pivot must also reach this fraction of the largest
+/// magnitude in its column.
+const PIVOT_REL_EPS : Double = 1.0e-9
+
+///|
+/// Feasibility tolerance of the Harris ratio test. A basic value may dip below zero
+/// by this much after a pivot; such values are reset to zero.
+const FEAS_EPS : Double = 1.0e-9
+
+///|
+/// Optimality tolerance on reduced costs, and the Phase 1 infeasibility threshold.
 const OPT_EPS : Double = 1.0e-9
 
 ///|
-/// Internal tableau representation. Row `m` is the objective row.
-///
-/// Columns layout (width = n + m + 1):
-///
-/// - `0..n`         : original variables `x`
-/// - `n..n+m`       : slacks (Phase 2) or slacks+artificials interleaved (Phase 1)
-/// - `n+m`          : RHS / current objective value (for row `m`)
+/// A pivot whose step length is at most this is degenerate.
+const DEGENERATE_STEP : Double = 1.0e-12
+
+///|
+/// Consecutive degenerate pivots after which Bland's rule takes over.
+const BLAND_AFTER : Int = 20
+
+///|
+/// Pivots between two rebuilds of the tableau from the original data.
+const REFACTOR_EVERY : Int = 40
+
+///|
+/// A Gauss-Jordan pivot below this magnitude (on the scaled basis) means the basis
+/// is numerically singular.
+const SINGULAR_EPS : Double = 1.0e-11
+
+///|
+/// Tie window, in ratio units, for Bland's leaving rule.
+const TIE_EPS : Double = 1.0e-12
+
+///|
+/// Dense tableau of the scaled problem. Columns: structural `0..<n`, slacks
+/// `n..<n+m`, then one artificial per row with a negative right-hand side
+/// (`art_start..<ncol`). Column `ncol` holds the basic solution `B⁻¹ b`.
 priv struct Tableau {
-  t : Array[Array[Double]]
-  m : Int // number of constraints (rows 0..m-1)
-  n_total : Int // total columns minus 1 (width of variable block)
-  basis : Array[Int] // length m; basis[i] = column index of the basic variable in row i
+  m : Int // number of constraints (rows)
+  ncol : Int // number of variable columns; the right-hand side sits at index `ncol`
+  art_start : Int // first artificial column; artificials never enter
+  a : Array[Array[Double]] // scaled, sign-normalised constraint matrix (m × ncol); never updated
+  b : Array[Double] // scaled, non-negative right-hand side
+  cost : Array[Double] // objective of the current phase, maximised (length ncol)
+  t : Array[Array[Double]] // B⁻¹ [A | b] (m × (ncol + 1))
+  z : Array[Double] // reduced costs c_B t − c; z[ncol] is the objective value (length ncol + 1)
+  basis : Array[Int] // basis[i] = column basic in row i
+  mut since_refactor : Int // pivots performed since the tableau was last rebuilt
 }
 
 ///|
-fn Tableau::rhs(self : Tableau, row : Int) -> Double {
-  self.t[row][self.n_total]
-}
-
-///|
-fn Tableau::entry(self : Tableau, row : Int, col : Int) -> Double {
-  self.t[row][col]
-}
-
-///|
-/// Pivot on (pivot_row, pivot_col): normalize pivot row, eliminate column in others.
-fn Tableau::pivot(self : Tableau, pivot_row : Int, pivot_col : Int) -> Unit {
-  let width = self.n_total + 1
-  let pivot = self.t[pivot_row][pivot_col]
-  for c in 0..<width {
-    self.t[pivot_row][c] = self.t[pivot_row][c] / pivot
+/// Power of two `s` with `v · s` in `[1/√2, √2]`, for finite `v`. Multiplying by `s`
+/// is exact in binary floating point. Values outside `(1e-300, 1e300)` are left alone.
+fn pow2_scale(v : Double) -> Double {
+  if !(v > 1.0e-300 && v < 1.0e300) {
+    return 1.0
   }
-  for r in 0..<(self.m + 1) {
-    if r == pivot_row {
-      continue
-    }
-    let factor = self.t[r][pivot_col]
-    if factor.abs() < PIVOT_EPS {
-      continue
-    }
-    for c in 0..<width {
-      self.t[r][c] = self.t[r][c] - factor * self.t[pivot_row][c]
-    }
+  let mut q = v
+  let mut s = 1.0
+  while q > 1.4142135623730951 {
+    q = q * 0.5
+    s = s * 0.5
   }
-  self.basis[pivot_row] = pivot_col
+  while q < 0.7071067811865476 {
+    q = q * 2.0
+    s = s * 2.0
+  }
+  s
 }
 
 ///|
-/// Bland's rule: smallest-index column with strictly negative objective-row entry.
-/// Returns -1 if no entering column exists (i.e. at optimum for current objective).
-fn Tableau::choose_entering(self : Tableau) -> Int {
-  let obj_row = self.m
-  for c in 0..<self.n_total {
-    if self.t[obj_row][c] < -OPT_EPS {
-      return c
+/// Rebuild `t` and `z` from the original data for the current basis: `t = B⁻¹ [A | b]`
+/// where `B` holds the basic columns, computed by Gauss-Jordan elimination with
+/// partial pivoting. Returns false when the basis is numerically singular.
+fn Tableau::refactor(self : Tableau) -> Bool {
+  let m = self.m
+  let w = 2 * m
+  let aug : Array[Array[Double]] = []
+  for i in 0..<m {
+    let row = Array::make(w, 0.0)
+    for k in 0..<m {
+      row[k] = self.a[i][self.basis[k]]
     }
+    row[m + i] = 1.0
+    aug.push(row)
   }
-  -1
-}
-
-///|
-/// Bland's rule: among rows with positive pivot-column entry, pick the one with
-/// the smallest ratio rhs / entry; break ties by smallest basis-variable index.
-/// Returns -1 if no such row (unbounded).
-fn Tableau::choose_leaving(self : Tableau, entering : Int) -> Int {
-  let mut leaving = -1
-  let mut best_ratio = 0.0
-  for r in 0..<self.m {
-    let a = self.t[r][entering]
-    if a > PIVOT_EPS {
-      let ratio = self.t[r][self.n_total] / a
-      if leaving == -1 ||
-        ratio < best_ratio - OPT_EPS ||
-        (ratio < best_ratio + OPT_EPS && self.basis[r] < self.basis[leaving]) {
-        leaving = r
-        best_ratio = ratio
+  for c in 0..<m {
+    let mut piv = c
+    for r in (c + 1)..<m {
+      if aug[r][c].abs() > aug[piv][c].abs() {
+        piv = r
+      }
+    }
+    if aug[piv][c].abs() < SINGULAR_EPS {
+      return false
+    }
+    if piv != c {
+      let tmp = aug[c]
+      aug[c] = aug[piv]
+      aug[piv] = tmp
+    }
+    let p = aug[c][c]
+    for k in 0..<w {
+      aug[c][k] = aug[c][k] / p
+    }
+    for r in 0..<m {
+      if r != c {
+        let f = aug[r][c]
+        if f != 0.0 {
+          for k in 0..<w {
+            aug[r][k] = aug[r][k] - f * aug[c][k]
+          }
+        }
       }
     }
   }
-  leaving
+  // Row k of B⁻¹ is aug[k][m..<2m] and belongs to the basic column basis[k].
+  let width = self.ncol + 1
+  for k in 0..<m {
+    let trow = self.t[k]
+    for j in 0..<width {
+      trow[j] = 0.0
+    }
+    for i in 0..<m {
+      let f = aug[k][m + i]
+      if f != 0.0 {
+        let arow = self.a[i]
+        for j in 0..<self.ncol {
+          trow[j] = trow[j] + f * arow[j]
+        }
+        trow[self.ncol] = trow[self.ncol] + f * self.b[i]
+      }
+    }
+  }
+  for j in 0..<width {
+    let mut acc = 0.0
+    for k in 0..<m {
+      acc = acc + self.cost[self.basis[k]] * self.t[k][j]
+    }
+    self.z[j] = if j < self.ncol { acc - self.cost[j] } else { acc }
+  }
+  self.since_refactor = 0
+  true
 }
 
 ///|
-/// Run pivot iterations until optimality, unboundedness, or MAX_ITERS.
-/// Returns `true` if optimal, `false` if unbounded.
-fn Tableau::optimize(self : Tableau) -> Bool raise SimplexError {
+/// Gauss-Jordan pivot on `(r, e)`: column `e` becomes basic in row `r`. Basic values
+/// that dip below zero by at most `FEAS_EPS` are reset to zero.
+fn Tableau::pivot(self : Tableau, r : Int, e : Int) -> Unit {
+  let rc = self.ncol
+  let prow = self.t[r]
+  let piv = prow[e]
+  for c in 0..<(rc + 1) {
+    prow[c] = prow[c] / piv
+  }
+  for i in 0..<self.m {
+    if i != r {
+      let row = self.t[i]
+      let f = row[e]
+      if f != 0.0 {
+        for c in 0..<(rc + 1) {
+          row[c] = row[c] - f * prow[c]
+        }
+      }
+    }
+  }
+  let fz = self.z[e]
+  if fz != 0.0 {
+    for c in 0..<(rc + 1) {
+      self.z[c] = self.z[c] - fz * prow[c]
+    }
+  }
+  self.basis[r] = e
+  self.since_refactor = self.since_refactor + 1
+  for i in 0..<self.m {
+    let v = self.t[i][rc]
+    if v < 0.0 && v >= -FEAS_EPS {
+      self.t[i][rc] = 0.0
+    }
+  }
+}
+
+///|
+/// Entering column among the structural and slack columns. Dantzig's rule takes the
+/// most negative reduced cost; Bland's rule takes the smallest index. Returns -1 at
+/// optimality.
+fn Tableau::entering(self : Tableau, bland : Bool) -> Int {
+  let mut best = -1
+  let mut best_z = -OPT_EPS
+  for j in 0..<self.art_start {
+    if self.z[j] < best_z {
+      best = j
+      best_z = self.z[j]
+      if bland {
+        break
+      }
+    }
+  }
+  best
+}
+
+///|
+/// Leaving row for entering column `e`. A row is admissible when its entry exceeds
+/// the pivot floor `max(PIVOT_ABS_EPS, PIVOT_REL_EPS · max_i |t_ie|)`. Dantzig mode
+/// uses Harris' two-pass test; Bland mode uses the exact minimum ratio, with ties
+/// broken by the smallest basis index. Returns -1 when no row is admissible.
+fn Tableau::leaving(self : Tableau, e : Int, bland : Bool) -> Int {
+  let rc = self.ncol
+  let mut colmax = 0.0
+  for i in 0..<self.m {
+    let v = self.t[i][e].abs()
+    if v > colmax {
+      colmax = v
+    }
+  }
+  let rel = PIVOT_REL_EPS * colmax
+  let pivot_floor = if rel > PIVOT_ABS_EPS { rel } else { PIVOT_ABS_EPS }
+  if bland {
+    let mut r = -1
+    let mut best = 0.0
+    for i in 0..<self.m {
+      let a = self.t[i][e]
+      if a > pivot_floor {
+        let rhs = self.t[i][rc]
+        let ratio = (if rhs > 0.0 { rhs } else { 0.0 }) / a
+        if r == -1 || ratio < best - TIE_EPS {
+          r = i
+          best = ratio
+        } else if ratio <= best + TIE_EPS && self.basis[i] < self.basis[r] {
+          r = i
+        }
+      }
+    }
+    return r
+  }
+  // Harris pass 1: the smallest step that keeps every basic value above -FEAS_EPS.
+  let mut bound = 0.0
+  let mut r1 = -1
+  for i in 0..<self.m {
+    let a = self.t[i][e]
+    if a > pivot_floor {
+      let step = (self.t[i][rc] + FEAS_EPS) / a
+      if r1 == -1 || step < bound {
+        bound = step
+        r1 = i
+      }
+    }
+  }
+  if r1 == -1 {
+    return -1
+  }
+  // Harris pass 2: among the rows whose ratio fits under `bound`, the largest pivot
+  // (ties go to the smallest basis index). `r1` is the starting candidate.
+  let mut r = r1
+  let mut best_a = self.t[r1][e]
+  for i in 0..<self.m {
+    let a = self.t[i][e]
+    if a > pivot_floor {
+      let rhs = self.t[i][rc]
+      let ratio = (if rhs > 0.0 { rhs } else { 0.0 }) / a
+      if ratio <= bound && (a > best_a || (a == best_a && self.basis[i] < self.basis[r])) {
+        r = i
+        best_a = a
+      }
+    }
+  }
+  r
+}
+
+///|
+/// Pivot until optimality (returns true), unboundedness (returns false), or the
+/// iteration cap (raises `IterationLimit`).
+fn Tableau::run(self : Tableau) -> Bool raise SimplexError {
+  let mut bland = false
+  let mut degenerate = 0
   for _iter in 0..<MAX_ITERS {
-    let entering = self.choose_entering()
-    if entering == -1 {
+    if self.since_refactor >= REFACTOR_EVERY {
+      if !self.refactor() {
+        raise IterationLimit
+      }
+    }
+    let e = self.entering(bland)
+    if e == -1 {
       return true
     }
-    let leaving = self.choose_leaving(entering)
-    if leaving == -1 {
+    let r = self.leaving(e, bland)
+    if r == -1 {
       return false
     }
-    self.pivot(leaving, entering)
+    let rhs = self.t[r][self.ncol]
+    let step = if rhs > 0.0 { rhs / self.t[r][e] } else { 0.0 }
+    if step <= DEGENERATE_STEP {
+      degenerate = degenerate + 1
+    } else {
+      degenerate = 0
+    }
+    bland = degenerate >= BLAND_AFTER
+    self.pivot(r, e)
   }
   raise IterationLimit
 }
@@ -152,7 +368,7 @@ pub suberror SimplexError {
 } derive(Show)
 
 ///|
-/// Solve a standard-form LP by two-phase tableau simplex with Bland's rule.
+/// Solve a standard-form LP by a two-phase tableau simplex (see the module notes).
 pub fn solve_lp(problem : LpProblem) -> SimplexStatus raise SimplexError {
   let m = problem.a.length()
   if m == 0 {
@@ -171,149 +387,162 @@ pub fn solve_lp(problem : LpProblem) -> SimplexStatus raise SimplexError {
     }
   }
 
-  // Flip rows with negative b so RHS is non-negative; this makes the slack an
-  // immediately usable basic variable for that row in Phase 1.
-  let a = Array::make(m, ([] : Array[Double]))
-  let b = Array::make(m, 0.0)
-  let flipped = Array::make(m, false)
+  // Scale the rows, then the columns, then the objective. Every factor is a power of two.
+  let row_scale = Array::make(m, 1.0)
   for r in 0..<m {
-    let row = Array::make(n, 0.0)
-    if problem.b[r] < 0.0 {
-      for c in 0..<n {
-        row[c] = -problem.a[r][c]
-      }
-      b[r] = -problem.b[r]
-      flipped[r] = true
-    } else {
-      for c in 0..<n {
-        row[c] = problem.a[r][c]
-      }
-      b[r] = problem.b[r]
-    }
-    a[r] = row
-  }
-
-  // Phase 1: tableau of width (n + m + m + 1) = vars + slacks + artificials + RHS.
-  // Slack for row r has coefficient +1 if !flipped[r], else -1 (after row flip).
-  // Artificial a_r always has +1, placed at column n + m + r.
-  // Objective: minimize sum of artificials → equivalently maximize −Σ a_r.
-  let width1 = n + m + m + 1
-  let t1 = Array::make(m + 1, ([] : Array[Double]))
-  let basis1 = Array::make(m, 0)
-  for r in 0..<m {
-    let row = Array::make(width1, 0.0)
+    let mut mx = 0.0
     for c in 0..<n {
-      row[c] = a[r][c]
-    }
-    // Slack: +1 if original b ≥ 0, else −1 (because we flipped the row)
-    row[n + r] = if flipped[r] { -1.0 } else { 1.0 }
-    row[n + m + r] = 1.0 // artificial
-    row[width1 - 1] = b[r]
-    t1[r] = row
-    basis1[r] = n + m + r // start with artificial as basis
-  }
-  let obj1 = Array::make(width1, 0.0)
-  // maximize −Σ a_r → reduced cost for each a_r is +1 in storage (we use
-  // the same "negative reduced cost triggers pivot" convention)
-  for r in 0..<m {
-    obj1[n + m + r] = 1.0
-  }
-  // Make artificials basic by subtracting their rows from the objective row.
-  // Current obj row has +1 in each artificial column; rows r have +1 in (n+m+r).
-  // After elimination: obj[c] -= sum_r(row_r[c]) for c in 0..width1.
-  for c in 0..<width1 {
-    let mut s = 0.0
-    for r in 0..<m {
-      s += t1[r][c]
-    }
-    obj1[c] = obj1[c] - s
-  }
-  t1[m] = obj1
-  let tab1 = Tableau::{ t: t1, m, n_total: width1 - 1, basis: basis1 }
-  let phase1_optimal = tab1.optimize()
-  ignore(phase1_optimal) // Phase 1 is always bounded (feasible directions add a to objective, which is non-positive after sign flip)
-
-  // Phase 1 objective value at row m = -Σ a_r. If > OPT_EPS (i.e. the
-  // stored value is < -OPT_EPS), original problem is infeasible.
-  let phase1_value = -tab1.rhs(m)
-  if phase1_value > OPT_EPS {
-    return Infeasible
-  }
-
-  // If an artificial is still basic at zero, pivot it out if possible.
-  // This is important to avoid carrying artificials into Phase 2.
-  for r in 0..<m {
-    if tab1.basis[r] >= n + m {
-      // Look for a non-artificial column with non-zero entry.
-      let mut replaced = false
-      for c in 0..<(n + m) {
-        if tab1.entry(r, c).abs() > PIVOT_EPS {
-          tab1.pivot(r, c)
-          replaced = true
-          break
-        }
-      }
-      if not(replaced) {
-        // Row is redundant; leave artificial in basis (its value is 0).
-        // Phase 2 will treat the artificial column as implicitly excluded via a blocked pivot.
+      let v = problem.a[r][c].abs()
+      if v > mx {
+        mx = v
       }
     }
-  }
-
-  // Phase 2: strip artificial columns, install real objective.
-  let width2 = n + m + 1
-  let t2 = Array::make(m + 1, ([] : Array[Double]))
-  let basis2 = Array::make(m, 0)
-  for r in 0..<m {
-    let row = Array::make(width2, 0.0)
-    for c in 0..<(n + m) {
-      row[c] = tab1.entry(r, c)
-    }
-    row[width2 - 1] = tab1.rhs(r)
-    t2[r] = row
-    basis2[r] = if tab1.basis[r] >= n + m {
-      // Orphan artificial in basis at zero; keep a dummy column reference that
-      // won't be chosen (we give it an out-of-range index so choose_leaving
-      // ignores degeneracy on it through standard ratio test).
-      // Clamp to n+r so the basis remains well-formed.
-      n + r
-    } else {
-      tab1.basis[r]
+    if mx > 0.0 {
+      row_scale[r] = pow2_scale(mx)
     }
   }
-  // Phase 2 objective row: maximize cᵀx → store -c in first n cols.
-  let obj2 = Array::make(width2, 0.0)
+  let col_scale = Array::make(n, 1.0)
   for c in 0..<n {
-    obj2[c] = -problem.c[c]
+    let mut mx = 0.0
+    for r in 0..<m {
+      let v = (row_scale[r] * problem.a[r][c]).abs()
+      if v > mx {
+        mx = v
+      }
+    }
+    if mx > 0.0 {
+      col_scale[c] = pow2_scale(mx)
+    }
   }
-  // Reduce the objective row to eliminate current basic variables.
+  let mut obj_max = 0.0
+  for c in 0..<n {
+    let v = (problem.c[c] * col_scale[c]).abs()
+    if v > obj_max {
+      obj_max = v
+    }
+  }
+  let obj_scale = if obj_max > 0.0 { pow2_scale(obj_max) } else { 1.0 }
+
+  // A row with a negative right-hand side is negated. Its slack then has coefficient
+  // -1, and an artificial variable (+1) starts in the basis instead.
+  let flipped = Array::make(m, false)
+  let mut n_art = 0
   for r in 0..<m {
-    let bcol = basis2[r]
-    if bcol < width2 - 1 {
-      let factor = obj2[bcol]
-      if factor.abs() > PIVOT_EPS {
-        for c in 0..<width2 {
-          obj2[c] = obj2[c] - factor * t2[r][c]
+    if problem.b[r] < 0.0 {
+      flipped[r] = true
+      n_art = n_art + 1
+    }
+  }
+  let art_start = n + m
+  let ncol = art_start + n_art
+  let a : Array[Array[Double]] = []
+  let b : Array[Double] = []
+  let basis : Array[Int] = []
+  let mut next_art = art_start
+  for r in 0..<m {
+    let sign = if flipped[r] { -1.0 } else { 1.0 }
+    let row = Array::make(ncol, 0.0)
+    for c in 0..<n {
+      row[c] = sign * (row_scale[r] * problem.a[r][c] * col_scale[c])
+    }
+    row[n + r] = sign
+    if flipped[r] {
+      row[next_art] = 1.0
+      basis.push(next_art)
+      next_art = next_art + 1
+    } else {
+      basis.push(n + r)
+    }
+    b.push(sign * (row_scale[r] * problem.b[r]))
+    a.push(row)
+  }
+  let t : Array[Array[Double]] = []
+  for _r in 0..<m {
+    t.push(Array::make(ncol + 1, 0.0))
+  }
+  let tab = Tableau::{
+    m,
+    ncol,
+    art_start,
+    a,
+    b,
+    cost: Array::make(ncol, 0.0),
+    t,
+    z: Array::make(ncol + 1, 0.0),
+    basis,
+    since_refactor: 0,
+  }
+
+  // Phase 1 (only when some right-hand side is negative): maximise -Σ artificials.
+  if n_art > 0 {
+    for j in art_start..<ncol {
+      tab.cost[j] = -1.0
+    }
+    if !tab.refactor() {
+      raise IterationLimit
+    }
+    // The objective is bounded above by zero, so `false` (no admissible row) only
+    // means the search stalled on noise; the residual check below decides.
+    ignore(tab.run())
+    if !tab.refactor() {
+      raise IterationLimit
+    }
+    let mut infeasibility = 0.0
+    for r in 0..<m {
+      if tab.basis[r] >= art_start && tab.t[r][ncol] > 0.0 {
+        infeasibility = infeasibility + tab.t[r][ncol]
+      }
+    }
+    if infeasibility > OPT_EPS {
+      return Infeasible
+    }
+    // Drive the basic artificials (at zero) out of the basis where a usable pivot
+    // exists. A row without one is redundant, and its artificial stays at zero.
+    for r in 0..<m {
+      if tab.basis[r] >= art_start {
+        let mut best_j = -1
+        let mut best_v = PIVOT_ABS_EPS
+        for j in 0..<art_start {
+          let v = tab.t[r][j].abs()
+          if v > best_v {
+            best_v = v
+            best_j = j
+          }
+        }
+        if best_j >= 0 {
+          tab.pivot(r, best_j)
         }
       }
     }
   }
-  t2[m] = obj2
-  let tab2 = Tableau::{ t: t2, m, n_total: width2 - 1, basis: basis2 }
-  let optimal = tab2.optimize()
-  if not(optimal) {
+
+  // Phase 2: maximise the scaled objective. Artificial columns stay out of play.
+  for j in 0..<ncol {
+    tab.cost[j] = 0.0
+  }
+  for j in 0..<n {
+    tab.cost[j] = obj_scale * (problem.c[j] * col_scale[j])
+  }
+  if !tab.refactor() {
+    raise IterationLimit
+  }
+  if !tab.run() {
     return Unbounded
   }
-
-  // Extract solution: for each original variable, find its basis row if any.
+  if !tab.refactor() {
+    raise IterationLimit
+  }
   let x = Array::make(n, 0.0)
   for r in 0..<m {
-    let bcol = tab2.basis[r]
-    if bcol < n {
-      x[bcol] = tab2.rhs(r)
+    let j = tab.basis[r]
+    if j < n {
+      x[j] = tab.t[r][ncol] * col_scale[j]
     }
   }
-  let value = tab2.rhs(m)
+  let mut value = 0.0
+  for j in 0..<n {
+    value = value + problem.c[j] * x[j]
+  }
   Optimal(value~, x~)
 }
 
