@@ -65,17 +65,48 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libopenblas-dev liblapack-dev
 
-      - name: Install BLAS (Windows)
+      # moon 0.10 on Windows builds with MSVC (cl.exe, found by moon itself)
+      # and ignores a MinGW MOON_CC, so OpenBLAS is the MSVC static build from
+      # scripts/windows-blas (LAPACK enabled), the same as pkdx's Windows leg.
+      - name: Restore OpenBLAS install cache (Windows)
         if: runner.os == 'Windows'
+        id: openblas-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blas\installed
+          key: nashmbt-openblas-msvc-x64-windows-static-${{ hashFiles('scripts/windows-blas/**') }}
+
+      - name: Install OpenBLAS with LAPACK (Windows, MSVC static)
+        if: runner.os == 'Windows'
+        id: openblas-install
         shell: pwsh
         run: |
-          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-openblas
-          Add-Content $env:GITHUB_PATH "C:\msys64\mingw64\bin"
+          # The runner's vcpkg clone may lack the pinned baseline, so fetch it
+          # (vcpkg resolves versions/baseline.json and host ports from it).
+          $baseline = (Get-Content -Raw scripts/windows-blas/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the vcpkg baseline $baseline failed" }
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          & $vcpkg install --triplet x64-windows-static `
+            --overlay-ports=scripts/windows-blas/ports `
+            --x-manifest-root=scripts/windows-blas `
+            --x-install-root=C:\blas\installed
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install openblas failed (exit $LASTEXITCODE)" }
+          $root = 'C:/blas/installed/x64-windows-static'
+          if (-not (Test-Path "$root/lib/openblas.lib")) { throw "openblas.lib not found under $root" }
+          if (-not ((Test-Path "$root/include/cblas.h") -or (Test-Path "$root/include/openblas/cblas.h"))) { throw "cblas.h not found under $root" }
+          Get-ChildItem "$root/lib" | Format-Table Name, Length | Out-String | Write-Host
+          # Read by scripts/configure_native_link_flags.sh in later steps.
+          Add-Content -Path $env:GITHUB_ENV -Value "NASHMBT_OPENBLAS_ROOT=$root"
 
-      - name: Configure MoonBit compiler (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "MOON_CC=C:/msys64/mingw64/bin/gcc.exe" >> "$GITHUB_ENV"
+      - name: Save OpenBLAS install cache (Windows)
+        # Saved right after a successful install, so a later failure in the
+        # Build or Test steps does not discard the OpenBLAS build.
+        if: runner.os == 'Windows' && steps.openblas-install.outcome == 'success' && steps.openblas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\blas\installed
+          key: ${{ steps.openblas-cache.outputs.cache-primary-key }}
 
       - name: moon update
         run: moon update
