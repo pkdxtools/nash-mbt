@@ -12,7 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          # macos-14 is no longer offered ("configuration 'macos-14-arm64-us-default'
+          # is not supported"). macos-15 is the arm64 label that replaces it.
+          - os: macos-15
             label: darwin-arm64
           - os: ubuntu-22.04
             label: linux-x86_64
@@ -61,12 +63,14 @@ jobs:
         shell: bash
 
       # `moon update` only refreshes the registry index — actual download to
-      # .mooncakes/ happens lazily on the next moon command. Force the fetch
-      # now so configure_native_link_flags.sh can rewrite the vendored mizchi
+      # .mooncakes/ happens lazily on the next moon command. `moon install` is
+      # not a fetch any more (it installs a global binary and needs <SOURCE>).
+      # Force the fetch now, migrating the legacy mizchi/* manifests that moonc
+      # rejects, so configure_native_link_flags.sh can rewrite the vendored
       # numbt / blas moon.pkg files (otherwise only the root moon.pkg is
       # rewritten and Windows fails to find cblas.h at the MSYS2 path).
       - name: Fetch dependencies
-        run: moon install
+        run: bash scripts/fetch_dependencies.sh
         shell: bash
 
       - name: Configure native link flags
