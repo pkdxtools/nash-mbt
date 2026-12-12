@@ -61,7 +61,7 @@ platforms, rewrite the link flags before invoking `moon`:
 | ------- | -------------------------------------------------------------------- |
 | Linux   | `-lopenblas -llapack -lm`                                            |
 | macOS   | `-framework Accelerate` (default)                                    |
-| Windows | `-LC:/msys64/mingw64/lib -lopenblas` (MSYS2; set MOON_CC accordingly)|
+| Windows | full path to an MSVC-built `openblas.lib` (CI: `scripts/windows-blas`)|
 
 See the comment block in `moon.pkg` for details.
 

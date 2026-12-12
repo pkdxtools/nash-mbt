@@ -118,7 +118,7 @@ jobs:
       # Force the fetch now, migrating the legacy mizchi/* manifests that moonc
       # rejects, so configure_native_link_flags.sh can rewrite the vendored
       # numbt / blas moon.pkg files (otherwise only the root moon.pkg is
-      # rewritten and Windows fails to find cblas.h at the MSYS2 path).
+      # rewritten and Windows cannot find cblas.h / openblas.lib).
       - name: Fetch dependencies
         run: bash scripts/fetch_dependencies.sh
         shell: bash
