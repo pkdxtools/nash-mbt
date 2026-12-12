@@ -26,19 +26,24 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # The toolchain is pinned to scripts/moon-version (moonc 0.10.18, the
+      # version pkdx builds with). With the latest CLI the legacy mizchi/*
+      # dependencies fail to load before they are unpacked into .mooncakes/,
+      # so fetch_dependencies.sh finds nothing to migrate. install_moon.sh
+      # checks the archive against scripts/moon-sha256.txt.
       - name: Install MoonBit (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          bash scripts/install_moon.sh
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Install MoonBit (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
-          Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
-          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
-          echo "$env:USERPROFILE\.moon\bin" | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
+          bash scripts/install_moon.sh
+          echo "$USERPROFILE/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Install BLAS (Linux)
         if: runner.os == 'Linux'
