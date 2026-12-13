@@ -44,6 +44,11 @@ fn normalize(counts : Array[Int]) -> Array[Double] {
 ///
 /// Returns time-averaged row and column mixed strategies after `iterations`
 /// rounds. The first round uses deterministic index-0 actions for tie-breaking.
+///
+/// With `iterations <= 1` only that first round is counted, so both strategies
+/// are pure on index 0. The uniform fallback for a strategy rejected by
+/// `MixedStrategy::new` is not reached in practice: normalized positive action
+/// counts always pass validation.
 pub fn fictitious_play(
   matrix : FiniteMatrix,
   iterations : Int,
@@ -75,10 +80,53 @@ pub fn fictitious_play(
 }
 
 ///|
+fn shift_max_to_zero(log_weights : Array[Double]) -> Unit {
+  let mut top = log_weights[0]
+  for v in log_weights {
+    if v > top {
+      top = v
+    }
+  }
+  for i in 0..<log_weights.length() {
+    log_weights[i] = log_weights[i] - top
+  }
+}
+
+///|
+fn softmax(log_weights : Array[Double]) -> Array[Double] {
+  let out = log_weights.map(fn(v) { @math.exp(v) })
+  let mut total = 0.0
+  for v in out {
+    total += v
+  }
+  for i in 0..<out.length() {
+    out[i] = out[i] / total
+  }
+  out
+}
+
+///|
+fn time_average(sums : Array[Double]) -> MixedStrategy {
+  let mut total = 0.0
+  for v in sums {
+    total += v
+  }
+  match MixedStrategy::new(sums.map(fn(v) { v / total })) {
+    Ok(s) => s
+    Err(_) => MixedStrategy::uniform(sums.length())
+  }
+}
+
+///|
 /// Multiplicative Weights Update solver for a zero-sum matrix game.
 ///
 /// `eta` is the learning rate; `sqrt(log(max(rows,cols)) / iterations)` is a
 /// standard choice. Returns time-averaged strategies.
+///
+/// Weights are kept in log space and shifted so the largest is 0 every round,
+/// so they cannot overflow or underflow to all zeros however many rounds run.
+/// Returns uniform strategies when `iterations <= 0` (no round is played) or
+/// `eta` is NaN or infinite.
 pub fn mwu(
   matrix : FiniteMatrix,
   iterations : Int,
@@ -86,8 +134,11 @@ pub fn mwu(
 ) -> (MixedStrategy, MixedStrategy) {
   let rows = matrix.rows()
   let cols = matrix.cols()
-  let w_row = Array::make(rows, 1.0)
-  let w_col = Array::make(cols, 1.0)
+  if iterations <= 0 || eta.is_nan() || eta.is_inf() {
+    return (MixedStrategy::uniform(rows), MixedStrategy::uniform(cols))
+  }
+  let log_w_row = Array::make(rows, 0.0)
+  let log_w_col = Array::make(cols, 0.0)
   // Scale payoffs to [0, 1] for stable exp updates.
   let mut min_e = matrix.at(0, 0)
   let mut max_e = matrix.at(0, 0)
@@ -106,22 +157,12 @@ pub fn mwu(
   let p_sum = Array::make(rows, 0.0)
   let q_sum = Array::make(cols, 0.0)
   for _t in 0..<iterations {
-    let mut sw_row = 0.0
+    let p = softmax(log_w_row)
+    let q = softmax(log_w_col)
     for i in 0..<rows {
-      sw_row += w_row[i]
-    }
-    let mut sw_col = 0.0
-    for j in 0..<cols {
-      sw_col += w_col[j]
-    }
-    let p = Array::make(rows, 0.0)
-    for i in 0..<rows {
-      p[i] = w_row[i] / sw_row
       p_sum[i] = p_sum[i] + p[i]
     }
-    let q = Array::make(cols, 0.0)
     for j in 0..<cols {
-      q[j] = w_col[j] / sw_col
       q_sum[j] = q_sum[j] + q[j]
     }
     // Row player: reward r[i] = Σ_j (A[i,j] − min_e) / span · q[j] ∈ [0, 1].
@@ -130,7 +171,7 @@ pub fn mwu(
       for j in 0..<cols {
         gain += (matrix.at(i, j) - min_e) / span * q[j]
       }
-      w_row[i] = w_row[i] * @math.exp(eta * gain)
+      log_w_row[i] = log_w_row[i] + eta * gain
     }
     // Col player: loss l[j] = Σ_i (A[i,j] − min_e) / span · p[i] ∈ [0, 1].
     for j in 0..<cols {
@@ -138,25 +179,10 @@ pub fn mwu(
       for i in 0..<rows {
         loss += (matrix.at(i, j) - min_e) / span * p[i]
       }
-      w_col[j] = w_col[j] * @math.exp(-eta * loss)
+      log_w_col[j] = log_w_col[j] - eta * loss
     }
+    shift_max_to_zero(log_w_row)
+    shift_max_to_zero(log_w_col)
   }
-  let t = iterations.to_double()
-  let p_avg = Array::make(rows, 0.0)
-  for i in 0..<rows {
-    p_avg[i] = p_sum[i] / t
-  }
-  let q_avg = Array::make(cols, 0.0)
-  for j in 0..<cols {
-    q_avg[j] = q_sum[j] / t
-  }
-  let p = match MixedStrategy::new(p_avg) {
-    Ok(s) => s
-    Err(_) => MixedStrategy::uniform(rows)
-  }
-  let q = match MixedStrategy::new(q_avg) {
-    Ok(s) => s
-    Err(_) => MixedStrategy::uniform(cols)
-  }
-  (p, q)
+  (time_average(p_sum), time_average(q_sum))
 }

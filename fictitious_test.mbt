@@ -37,3 +37,18 @@ test "mwu_output_matches_exact_solver_within_exploitability_bound" {
     _ => assert_true(false)
   }
 }
+
+///|
+test "mwu_stays_finite_when_unnormalized_weights_would_overflow" {
+  // Scaled row gains average 1/3, so eta·Σgain passes exp's overflow point
+  // (~709.8) after ~43k rounds; unnormalized weights would become +Inf.
+  let a = FiniteMatrix::new([[3.0, -1.0], [-1.0, 1.0]]).unwrap()
+  let (p, q) = mwu(a, 200000, 0.05)
+  for s in [p, q] {
+    for i in 0..<s.len() {
+      assert_false(s.at(i).is_nan() || s.at(i).is_inf())
+    }
+    assert_true((s.at(0) - 1.0 / 3.0).abs() < 0.01)
+  }
+  assert_true(exploitability(a, p, q) < 0.01)
+}
